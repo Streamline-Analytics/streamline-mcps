@@ -1,0 +1,19 @@
+[package]
+name = "jira-mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "jira-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+mcp-common = { path = "../mcp-common" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
