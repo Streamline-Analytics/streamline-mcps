@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - label: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - label: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: >
+          cargo build --release --target ${{ matrix.target }}
+          -p streamline-fab
+          -p jira-mcp
+          -p outlook-mcp
+          -p pbi-vm-mcp
+          -p pbi-qa
+          -p vercel-mcp
+          -p azure-mcp
+          -p aws-mcp-proxy
+          -p web-fetch
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="streamline-mcps-${TAG}-${{ matrix.label }}"
+          mkdir -p "${STAGE}" dist
+          for bin in streamline-fab jira-mcp outlook-mcp pbi-vm-mcp pbi-qa vercel-mcp azure-mcp aws-mcp-proxy web-fetch; do
+            cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
+          done
+          cp README.md "${STAGE}/README.md"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = $env:GITHUB_REF_NAME
+          $Stage = "streamline-mcps-$Tag-${{ matrix.label }}"
+          New-Item -ItemType Directory -Force -Path $Stage, dist | Out-Null
+          $bins = @("streamline-fab", "jira-mcp", "outlook-mcp", "pbi-vm-mcp", "pbi-qa", "vercel-mcp", "azure-mcp", "aws-mcp-proxy", "web-fetch")
+          foreach ($b in $bins) {
+            Copy-Item "target/${{ matrix.target }}/release/$b.exe" "$Stage/$b.exe"
+          }
+          Copy-Item "README.md" "$Stage/README.md"
+          Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Stage.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Streamline MCPs ${GITHUB_REF_NAME}" \
+            --generate-notes
