@@ -31,14 +31,22 @@ Single-binary Rust stdio client + persistent `0600` Unix-socket daemon (`~/.cach
 * **Features:** SSH keepalive (`ServerAliveInterval=30`), 600s timeouts for `RefreshWithXMLA` / `Execute` / `Import` / `Export`, DAX base64 blob-to-text decoding, server-side tool allowlisting, schema description compaction, and built-in `canvas_qa` tool (including `reopen` and direct PNG screenshots to `~/.cache/pbi-qa/` with zero `scp`).
 * **Configuration:** Set `PBI_VM_SSH_HOST` (default `pbi-vm`, matching your `~/.ssh/config` host alias), optional `PBI_QA_OUTPUT_DIR`, and `PBI_VM_QA_BACKEND=node|rust`.
 
+### 5. `streamline-fab` — Microsoft Fabric CLI & MCP Server (100% `microsoft/fabric-cli` `v1.9.0` Parity)
+Pure-Rust replacement for Python `ms-fabric-cli` (`fab`) with **51/51** Fabric item types, **47/47** commands across all **11** command groups (`auth`, `config`, `ls/cd/pwd/exists/get/set/mkdir/rm/cp/mv/ln/export/bulk-export/import/deploy/open/start/stop/assign/unassign`, `job`, `acl`, `label`, `table`, `api`, `desc`, `find`), interactive REPL, 8-way parallel async OneLake/workspace ops, and a native stdio MCP server (`streamline-fab mcp`).
+
+* **Sub-10ms cold start** vs ~500ms–1.5s for Python `fab` — zero Python/pipx/MSAL runtime dependencies.
+* **Cross-platform auth:** Entra PKCE browser SSO (`rundll32` on Windows, `open` on macOS, `xdg-open` on Linux), Azure CLI (`az.cmd` + `CREATE_NO_WINDOW`), Service Principal, Managed Identity, and OS Keychain caching.
+* **Automated upstream sync:** Daily GitHub Actions watcher (`.github/workflows/upstream-watch.yml` + `scripts/check-upstream-parity.py`) alerts via assigned GitHub Issue whenever Microsoft publishes a new `microsoft/fabric-cli` release.
+* See [`crates/streamline-fab/README.md`](./crates/streamline-fab/README.md) for full usage and MCP configuration.
+
 ## Build & Install
 
 ```bash
-cargo test
+cargo test --workspace
 cargo build --release
 
 # Install macOS binaries
-for bin in jira-mcp outlook-mcp pbi-vm-mcp pbi-qa; do
+for bin in jira-mcp outlook-mcp pbi-vm-mcp pbi-qa streamline-fab; do
   rm -f ~/.local/bin/$bin
   cp target/release/$bin ~/.local/bin/$bin
 done

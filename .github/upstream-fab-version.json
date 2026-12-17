@@ -1,0 +1,8 @@
+{
+  "upstream_repo": "microsoft/fabric-cli",
+  "tracked_tag": "v1.9.0",
+  "tracked_commit": "5b504195c63ef54c7382ca8e8a9d9759717f0ec5",
+  "tracked_item_types": 51,
+  "tracked_command_groups": 11,
+  "synced_at": "2026-12-17"
+}

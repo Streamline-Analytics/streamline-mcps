@@ -6,6 +6,8 @@ members = [
     "crates/outlook-mcp",
     "crates/pbi-vm-mcp",
     "crates/pbi-qa",
+    "crates/streamline-fab-core",
+    "crates/streamline-fab",
 ]
 
 [workspace.package]
