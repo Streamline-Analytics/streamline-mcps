@@ -91,6 +91,23 @@ jobs:
           cp README.md "${STAGE}/README.md"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
+      - name: Sign Windows binaries (Azure Artifact Signing)
+        if: matrix.archive == 'zip' && startsWith(github.ref, 'refs/tags/v')
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\${{ matrix.target }}\release
+          files-folder-filter: exe
+          files-folder-recurse: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
