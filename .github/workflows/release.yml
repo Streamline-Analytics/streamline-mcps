@@ -50,13 +50,27 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build release binaries (Unix — all 9 crates)
+        if: matrix.archive == 'tar.gz'
         run: >
           cargo build --release --target ${{ matrix.target }}
           -p streamline-fab
           -p jira-mcp
           -p outlook-mcp
           -p pbi-vm-mcp
+          -p pbi-qa
+          -p vercel-mcp
+          -p azure-mcp
+          -p aws-mcp-proxy
+          -p web-fetch
+
+      - name: Build release binaries (Windows — 8 native crates; pbi-vm-mcp is a Unix SSH bridge)
+        if: matrix.archive == 'zip'
+        run: >
+          cargo build --release --target ${{ matrix.target }}
+          -p streamline-fab
+          -p jira-mcp
+          -p outlook-mcp
           -p pbi-qa
           -p vercel-mcp
           -p azure-mcp
@@ -85,7 +99,7 @@ jobs:
           $Tag = $env:GITHUB_REF_NAME
           $Stage = "streamline-mcps-$Tag-${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path $Stage, dist | Out-Null
-          $bins = @("streamline-fab", "jira-mcp", "outlook-mcp", "pbi-vm-mcp", "pbi-qa", "vercel-mcp", "azure-mcp", "aws-mcp-proxy", "web-fetch")
+          $bins = @("streamline-fab", "jira-mcp", "outlook-mcp", "pbi-qa", "vercel-mcp", "azure-mcp", "aws-mcp-proxy", "web-fetch")
           foreach ($b in $bins) {
             Copy-Item "target/${{ matrix.target }}/release/$b.exe" "$Stage/$b.exe"
           }
