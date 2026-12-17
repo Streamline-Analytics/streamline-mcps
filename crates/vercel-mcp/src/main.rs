@@ -33,13 +33,11 @@ enum Cmd {
 
 struct VercelClient {
     http: Client,
-    token: String,
     default_team_id: Option<String>,
 }
 
 impl VercelClient {
-    fn from_env_or_store() -> Result<Self> {
-        let token = load_vercel_token()?;
+    fn new() -> Result<Self> {
         let default_team_id = std::env::var("VERCEL_TEAM_ID")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -50,7 +48,6 @@ impl VercelClient {
             .build()?;
         Ok(Self {
             http,
-            token,
             default_team_id,
         })
     }
@@ -63,6 +60,7 @@ impl VercelClient {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<Value> {
+        let token = load_vercel_token()?;
         let mut u = url::Url::parse(&format!(
             "{}/{}",
             VERCEL_API_BASE,
@@ -81,7 +79,7 @@ impl VercelClient {
             u.query_pairs_mut().append_pair(k, v);
         }
 
-        let mut req = self.http.request(method, u).bearer_auth(&self.token);
+        let mut req = self.http.request(method, u).bearer_auth(&token);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -459,7 +457,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         None | Some(Cmd::Mcp) => {
-            let client = Arc::new(VercelClient::from_env_or_store()?);
+            let client = Arc::new(VercelClient::new()?);
             let tool_list = tools();
             mcp_common::run_stdio_server(
                 "vercel-mcp",
