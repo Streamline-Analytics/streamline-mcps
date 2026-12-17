@@ -136,6 +136,21 @@ fn build_tools() -> Vec<ToolDef> {
             }),
         ),
         ToolDef::new(
+            "attach_file",
+            "Upload one or more local files (e.g. PNG/JPG screenshots, PDFs, CSVs, XLSX) as attachments to a Jira issue. Uses multipart POST /rest/api/3/issue/{key}/attachments with X-Atlassian-Token: no-check. Optionally posts a Markdown comment referencing them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "issue_key": { "type": "string", "description": "Issue key, e.g. SCRUM-927" },
+                    "file_path": { "type": "string", "description": "Single local file path to upload (e.g. /tmp/screenshot.png or ~/.cache/pbi-qa/page.png)" },
+                    "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Multiple local file paths to upload (max 10, <=25 MiB each)" },
+                    "filename": { "type": "string", "description": "Optional override filename (only valid when uploading a single file)" },
+                    "comment": { "type": "string", "description": "Optional Markdown comment posted after uploading" }
+                },
+                "required": ["issue_key"]
+            }),
+        ),
+        ToolDef::new(
             "manage_sprint",
             "Create, start, close a sprint, or move issues into a sprint. Confirm with user before creating/closing sprints.",
             json!({
@@ -219,6 +234,23 @@ async fn handle_tool(client: Arc<JiraClient>, name: String, args: Value) -> Tool
             let board_id = args.get("board_id").and_then(|v| v.as_i64());
             let state = args.get("state").and_then(|v| v.as_str()).unwrap_or("active,future");
             client.list_sprints(board_id, project, state).await
+        }
+        "attach_file" => {
+            let key = args.get("issue_key").and_then(|v| v.as_str()).unwrap_or("");
+            let mut paths: Vec<String> = Vec::new();
+            if let Some(p) = args.get("file_path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                paths.push(p.to_string());
+            }
+            if let Some(arr) = args.get("file_paths").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        paths.push(s.to_string());
+                    }
+                }
+            }
+            let filename = args.get("filename").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let comment = args.get("comment").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            client.attach_files(key, &paths, filename, comment).await
         }
         "manage_sprint" => client.manage_sprint(&args).await,
         other => return ToolResult::error(format!("Unknown tool: {other}")),

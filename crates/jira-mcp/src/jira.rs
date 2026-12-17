@@ -16,6 +16,8 @@ use crate::adf::{adf_to_markdown, markdown_to_adf};
 const KEYCHAIN_SERVICE: &str = "streamline-jira-mcp";
 const KEYCHAIN_ACCOUNT: &str = "default";
 const DEFAULT_SPRINT_FIELD: &str = "customfield_10020";
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_CALL: usize = 10;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JiraCreds {
@@ -226,6 +228,7 @@ impl JiraClient {
         let auth_header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw));
         let http = reqwest::Client::builder()
             .user_agent("streamline-jira-mcp/0.1")
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(45))
             .build()?;
         Ok(Self {
@@ -472,6 +475,29 @@ impl JiraClient {
         }
         if !links.is_empty() {
             out["links"] = json!(links);
+        }
+
+        let attachments: Vec<Value> = f
+            .get("attachment")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| {
+                        json!({
+                            "id": a["id"],
+                            "filename": a["filename"],
+                            "mimeType": a["mimeType"],
+                            "size": a["size"],
+                            "created": a["created"],
+                            "author": a.pointer("/author/displayName"),
+                            "content": a["content"],
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !attachments.is_empty() {
+            out["attachments"] = json!(attachments);
         }
 
         if include_comments {
@@ -1131,6 +1157,293 @@ impl JiraClient {
             other => bail!("Unknown manage_sprint action: {other}"),
         }
     }
+
+    /// Upload 1..=10 local files to a Jira issue via multipart `POST /rest/api/3/issue/{key}/attachments`.
+    /// Optionally posts a Markdown comment referencing the uploaded attachments.
+    pub async fn attach_files(
+        &self,
+        key: &str,
+        paths: &[String],
+        filename_override: Option<&str>,
+        comment: Option<&str>,
+    ) -> Result<Value> {
+        let key = validate_key(key)?;
+        if paths.is_empty() {
+            bail!("file_path or file_paths is required");
+        }
+        if paths.len() > MAX_ATTACHMENTS_PER_CALL {
+            bail!("At most {MAX_ATTACHMENTS_PER_CALL} files may be attached per call");
+        }
+        if filename_override.is_some() && paths.len() > 1 {
+            bail!("filename override can only be used when uploading a single file");
+        }
+
+        let url = format!("{}/rest/api/3/issue/{key}/attachments", self.creds.base_url);
+        let mut uploaded: Vec<Value> = Vec::new();
+
+        for raw in paths {
+            let canon = validate_attachment_path(raw)?;
+            let raw_name = filename_override
+                .map(str::to_string)
+                .or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .ok_or_else(|| anyhow!("Could not determine filename for {:?}", raw))?;
+            let fname = sanitize_filename(&raw_name)?;
+            let mime = guess_mime(&fname);
+
+            let bytes = tokio::fs::read(&canon)
+                .await
+                .with_context(|| format!("Failed reading attachment {:?}", canon))?;
+            if bytes.is_empty() {
+                bail!("Refusing to upload empty file {:?}", canon);
+            }
+            if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                bail!(
+                    "Attachment '{}' exceeds {} MiB limit",
+                    fname,
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                );
+            }
+
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(fname.clone())
+                .mime_str(mime)
+                .with_context(|| format!("Invalid MIME type '{mime}'"))?;
+            let form = reqwest::multipart::Form::new().part("file", part);
+
+            let resp = self
+                .http
+                .post(&url)
+                .header("Authorization", &self.auth_header)
+                .header("Accept", "application/json")
+                .header("X-Atlassian-Token", "no-check")
+                .timeout(std::time::Duration::from_secs(120))
+                .multipart(form)
+                .send()
+                .await
+                .with_context(|| format!("POST /rest/api/3/issue/{key}/attachments failed for '{fname}'"))?;
+
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                if status.as_u16() == 401 {
+                    let (_, note) = self.creds.expiry_notice();
+                    bail!(
+                        "HTTP 401 uploading '{fname}' to {key}: Jira rejected API token for {}. {note}",
+                        self.creds.email
+                    );
+                }
+                let snippet: String = text.chars().take(1200).collect();
+                bail!(
+                    "HTTP {} uploading '{}' to {}: {}",
+                    status.as_u16(),
+                    fname,
+                    key,
+                    snippet
+                );
+            }
+
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if let Some(arr) = parsed.as_array() {
+                for a in arr {
+                    uploaded.push(json!({
+                        "id": a["id"],
+                        "filename": a["filename"],
+                        "mimeType": a["mimeType"],
+                        "size": a["size"],
+                        "created": a["created"],
+                        "content": a["content"],
+                        "thumbnail": a["thumbnail"],
+                    }));
+                }
+            } else {
+                uploaded.push(json!({ "filename": fname, "raw": parsed }));
+            }
+        }
+
+        let mut out = json!({
+            "issueKey": key,
+            "url": format!("{}/browse/{}", self.creds.base_url, key),
+            "count": uploaded.len(),
+            "uploaded": uploaded,
+        });
+
+        if let Some(body) = comment.map(str::trim).filter(|s| !s.is_empty()) {
+            let c = self.comment(key, body, None).await?;
+            out["comment"] = c;
+        }
+
+        Ok(out)
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn allowed_attach_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(std::env::temp_dir()) {
+        roots.push(c);
+    }
+    for base in ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"] {
+        if let Ok(c) = std::fs::canonicalize(base)
+            && !roots.contains(&c)
+        {
+            roots.push(c);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = PathBuf::from(&home);
+        for sub in [
+            "Desktop",
+            "Downloads",
+            "Pictures",
+            "Documents",
+            "Git",
+            ".cache/pbi-qa",
+        ] {
+            if let Ok(c) = std::fs::canonicalize(h.join(sub))
+                && !roots.contains(&c)
+            {
+                roots.push(c);
+            }
+        }
+    }
+    if let Ok(extra) = std::env::var("JIRA_MCP_ATTACH_ROOTS") {
+        for dir in std::env::split_paths(&extra) {
+            if let Ok(c) = std::fs::canonicalize(dir)
+                && !roots.contains(&c)
+            {
+                roots.push(c);
+            }
+        }
+    }
+    roots
+}
+
+fn is_sensitive_path(canon: &std::path::Path) -> bool {
+    let blocked_dirs = [
+        ".ssh",
+        ".aws",
+        ".azure",
+        ".gnupg",
+        ".kube",
+        ".dsh",
+        ".mcp-auth",
+        "keychains",
+    ];
+    for comp in canon.components() {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if blocked_dirs.contains(&s.as_str()) || s.starts_with(".azure-") {
+            return true;
+        }
+    }
+    let full = canon.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if full.starts_with("/etc/")
+        || full.starts_with("/private/etc/")
+        || full.starts_with("/system/")
+        || full.contains("/.config/jira-mcp/")
+    {
+        return true;
+    }
+    if let Some(name) = canon.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+        && (name == ".env"
+            || name.starts_with(".env.")
+            || name.ends_with(".env")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.ends_with(".p12")
+            || name.ends_with(".pfx")
+            || name.ends_with(".kdbx")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name == "auth.json"
+            || name == "credentials"
+            || name == "credentials.json"
+            || name == "secrets.json")
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_attachment_path(raw: &str) -> Result<PathBuf> {
+    let expanded = expand_tilde(raw);
+    let canon = std::fs::canonicalize(&expanded)
+        .with_context(|| format!("Attachment file not found: {:?}", raw))?;
+    let meta = std::fs::metadata(&canon)
+        .with_context(|| format!("Cannot stat attachment: {:?}", canon))?;
+    if !meta.is_file() {
+        bail!("Attachment path is not a regular file: {:?}", raw);
+    }
+    if meta.len() == 0 {
+        bail!("Refusing to upload empty file: {:?}", raw);
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        bail!(
+            "Attachment {:?} is {} bytes, exceeding {} MiB limit",
+            raw,
+            meta.len(),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        );
+    }
+    if is_sensitive_path(&canon) {
+        bail!("Refusing to upload sensitive/credential file: {:?}", raw);
+    }
+    let roots = allowed_attach_roots();
+    if !roots.iter().any(|r| canon.starts_with(r)) {
+        bail!(
+            "Refusing attachment outside allowed directories (/tmp, Desktop, Downloads, Pictures, Documents, Git, ~/.cache/pbi-qa; set JIRA_MCP_ATTACH_ROOTS to allow more): {:?}",
+            raw
+        );
+    }
+    Ok(canon)
+}
+
+fn sanitize_filename(raw: &str) -> Result<String> {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\' | '/' | '\r' | '\n'))
+        .take(200)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        bail!("Invalid attachment filename: {:?}", raw);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn guess_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "csv" => "text/csv",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 fn extract_sprint(fields: &Value) -> Value {
@@ -1160,4 +1473,41 @@ fn compact_issue_row(issue: &Value) -> Value {
         "labels": f["labels"],
         "updated": f["updated"]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_strips_header_injection_and_paths() {
+        assert_eq!(sanitize_filename("page_1.png").unwrap(), "page_1.png");
+        assert_eq!(sanitize_filename("/tmp/sub/shot.png").unwrap(), "shot.png");
+        assert_eq!(sanitize_filename("bad\"name\r\nX-Inject: 1.png").unwrap(), "badnameX-Inject: 1.png");
+        assert!(sanitize_filename("..").is_err());
+        assert!(sanitize_filename("").is_err());
+    }
+
+    #[test]
+    fn guess_mime_maps_common_types() {
+        assert_eq!(guess_mime("shot.PNG"), "image/png");
+        assert_eq!(guess_mime("report.pdf"), "application/pdf");
+        assert_eq!(guess_mime("book.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        assert_eq!(guess_mime("unknown.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn validate_attachment_path_allows_tmp_png_and_blocks_secrets() {
+        let tmp_png = std::env::temp_dir().join(format!("jira_mcp_test_{}.png", std::process::id()));
+        std::fs::write(&tmp_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        assert!(validate_attachment_path(tmp_png.to_str().unwrap()).is_ok());
+        let _ = std::fs::remove_file(&tmp_png);
+
+        let tmp_env = std::env::temp_dir().join(format!("jira_mcp_test_{}.env", std::process::id()));
+        std::fs::write(&tmp_env, b"SECRET=1").unwrap();
+        assert!(validate_attachment_path(tmp_env.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(&tmp_env);
+
+        assert!(validate_attachment_path("/etc/passwd").is_err());
+    }
 }
