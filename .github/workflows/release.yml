@@ -21,12 +21,12 @@ jobs:
       matrix:
         include:
           - label: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
           - label: macos-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
