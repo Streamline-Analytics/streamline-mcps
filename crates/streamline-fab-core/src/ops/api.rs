@@ -107,6 +107,18 @@ pub async fn request(ctx: &FabContext, endpoint: &str, opts: &ApiOptions) -> Fab
             "headers": resp.headers,
             "text": resp.body
         })
+    } else if resp.status == 202 {
+        let mut lro_hdrs = serde_json::Map::new();
+        for k in ["location", "x-ms-operation-id", "retry-after"] {
+            if let Some(v) = resp.headers.get(k) {
+                lro_hdrs.insert(k.to_string(), json!(v));
+            }
+        }
+        json!({
+            "status_code": resp.status,
+            "headers": lro_hdrs,
+            "text": resp.body
+        })
     } else {
         json!({
             "status_code": resp.status,
