@@ -534,8 +534,31 @@ impl FabricClient {
         })?;
         let expected_base = url::Url::parse(self.endpoints.base_for(audience))
             .map_err(|_| FabError::new(ErrorCode::InvalidHostname, "Invalid base URL"))?;
+
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let expected_host = expected_base.host_str().unwrap_or("").to_ascii_lowercase();
+
+        // Allow exact base host OR official Microsoft regional cluster hosts for LRO/pagination
+        // (e.g. `wabi-australia-southeast-b-primary-redirect.analysis.windows.net` returned on 202 Location).
+        let host_allowed = host == expected_host
+            || (parsed.scheme() == "https"
+                && match audience {
+                    Audience::Fabric | Audience::PowerBi => {
+                        host.ends_with(".fabric.microsoft.com")
+                            || host.ends_with(".powerbi.com")
+                            || host.ends_with(".analysis.windows.net")
+                    }
+                    Audience::Storage => {
+                        host.ends_with(".dfs.fabric.microsoft.com")
+                            || host.ends_with(".blob.core.windows.net")
+                    }
+                    Audience::Azure => {
+                        host == "management.azure.com" || host.ends_with(".management.azure.com")
+                    }
+                });
+
         if parsed.scheme() != expected_base.scheme()
-            || parsed.host_str() != expected_base.host_str()
+            || !host_allowed
             || parsed.port_or_known_default() != expected_base.port_or_known_default()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
