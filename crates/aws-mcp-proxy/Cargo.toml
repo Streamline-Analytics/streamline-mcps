@@ -1,0 +1,19 @@
+[package]
+name = "aws-mcp-proxy"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust AWS SigV4 stdio-to-HTTPS MCP proxy (replaces uvx mcp-proxy-for-aws)"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+hmac = "0.12"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }

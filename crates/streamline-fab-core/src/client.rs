@@ -121,6 +121,7 @@ impl FabricClient {
     ) -> FabResult<Self> {
         let http = Client::builder()
             .user_agent(format!("streamline-fab/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| FabError::new(ErrorCode::UnexpectedError, format!("HTTP build error: {}", e)))?;
@@ -202,6 +203,7 @@ impl FabricClient {
             if let Some(uri) = resp
                 .body
                 .get("continuationUri")
+                .or_else(|| resp.body.get("nextLink"))
                 .or_else(|| resp.body.get("@odata.nextLink"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())

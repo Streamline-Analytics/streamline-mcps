@@ -37,7 +37,20 @@ Pure-Rust replacement for Python `ms-fabric-cli` (`fab`) with **51/51** Fabric i
 * **Sub-10ms cold start** vs ~500ms–1.5s for Python `fab` — zero Python/pipx/MSAL runtime dependencies.
 * **Cross-platform auth:** Entra PKCE browser SSO (`rundll32` on Windows, `open` on macOS, `xdg-open` on Linux), Azure CLI (`az.cmd` + `CREATE_NO_WINDOW`), Service Principal, Managed Identity, and OS Keychain caching.
 * **Automated upstream sync:** Daily GitHub Actions watcher (`.github/workflows/upstream-watch.yml` + `scripts/check-upstream-parity.py`) alerts via assigned GitHub Issue whenever Microsoft publishes a new `microsoft/fabric-cli` release.
+* **Built-in Fabric IQ proxy (`streamline-fab fabriciq-mcp`) & Pipeline DAG linter (`streamline-fab dag-validate`).**
 * See [`crates/streamline-fab/README.md`](./crates/streamline-fab/README.md) for full usage and MCP configuration.
+
+### 6. `vercel-mcp` — Lean Vercel REST MCP Server
+Direct pure-Rust client to `https://api.vercel.com` replacing heavy `npx mcp-remote https://mcp.vercel.com` + Python wrappers (~212 tools → **10 lean tools**, ~1,100 tokens: `list_teams`, `list_projects`, `get_project`, `list_deployments`, `get_deployment`, `get_deployment_events`, `get_runtime_logs`, `list_project_domains`, `list_env_vars` [metadata-only], `redeploy`). Reads `VERCEL_TOKEN`, OS Keychain (`vercel-mcp set-token`), or Vercel CLI `auth.json`.
+
+### 7. `azure-mcp` — Lean Azure Resource Manager MCP Server
+Replaces heavy `npx -y @azure/mcp@latest` (~150+ tools) with **11 focused tools** (~1,200 tokens: subscriptions, resource groups, resources, storage accounts, Key Vaults & secret metadata, Web Apps, Container Apps, SQL/Postgres servers, Fabric capacities, and raw ARM requests) reusing `streamline-fab-core`'s Entra/`az.cmd` auth (honoring `AZURE_CONFIG_DIR`).
+
+### 8. `aws-mcp-proxy` — Pure-Rust AWS SigV4 stdio ↔ HTTPS MCP Proxy
+Drop-in replacement for Python `uvx mcp-proxy-for-aws` with <5ms startup, strict `.api.aws`/`.amazonaws.com` HTTPS allowlisting, full AWS Signature V4 signing (env vars or `aws configure export-credentials`), and `--skip-auth` support.
+
+### 9. `web-fetch` — SSRF-Safe HTML-to-Markdown Fetcher & MCP Server
+Pure-Rust replacement for Python `trafilatura` — strips scripts/nav/chrome, extracts clean Markdown or plain text, blocks private/loopback/link-local/CGNAT IPs after DNS resolution, and runs as both CLI (`web-fetch <url>`) and stdio MCP (`web-fetch mcp`).
 
 ## Build & Install
 
@@ -46,7 +59,7 @@ cargo test --workspace
 cargo build --release
 
 # Install macOS binaries
-for bin in jira-mcp outlook-mcp pbi-vm-mcp pbi-qa streamline-fab; do
+for bin in jira-mcp outlook-mcp pbi-vm-mcp pbi-qa streamline-fab vercel-mcp azure-mcp aws-mcp-proxy web-fetch; do
   rm -f ~/.local/bin/$bin
   cp target/release/$bin ~/.local/bin/$bin
 done

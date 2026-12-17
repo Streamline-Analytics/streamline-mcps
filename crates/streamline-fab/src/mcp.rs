@@ -357,6 +357,15 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {"path": {"type": "string"}}
             }
+        },
+        {
+            "name": "fab_dag_validate",
+            "description": "Validate Fabric Data Pipeline DAGs (*.DataPipeline/pipeline-content.json) for Wait-0, cycles, broken dependsOn, duplicate activities, and Try-Catch failure swallows.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {"path": {"type": "string", "description": "Local directory or pipeline-content.json path"}}
+            }
         }
     ])
 }
@@ -521,6 +530,10 @@ async fn execute_tool(ctx: &FabContext, name: &str, args: &Value) -> Result<Valu
         "fab_desc" => {
             let cwd = ctx.cwd().await;
             ops::describe::describe(opt_str("path").as_deref(), &cwd)
+        }
+        "fab_dag_validate" => {
+            let p = PathBuf::from(req_str("path")?);
+            ops::dag::validate_path(&p).map(|r| serde_json::to_value(r).unwrap())
         }
         other => {
             return Err(ToolCallErr::InvalidParams(format!(

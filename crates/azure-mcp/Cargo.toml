@@ -1,0 +1,16 @@
+[package]
+name = "azure-mcp"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust lean Azure ARM MCP server (11 tools, zero npx/Node bloat)"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+mcp-common = { path = "../mcp-common" }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+streamline-fab-core = { path = "../streamline-fab-core" }
+tokio = { workspace = true }
+url = { workspace = true }

@@ -65,7 +65,8 @@ impl Audience {
 
     pub fn az_resource(&self) -> &'static str {
         match self {
-            Self::Fabric | Self::PowerBi => "https://api.fabric.microsoft.com",
+            Self::Fabric => "https://api.fabric.microsoft.com",
+            Self::PowerBi => "https://analysis.windows.net/powerbi/api",
             Self::Storage => "https://storage.azure.com",
             Self::Azure => "https://management.azure.com",
         }
@@ -742,9 +743,14 @@ fn fetch_az_cli_token(audience: Audience) -> FabResult<CachedToken> {
             }
             Ok(out) => {
                 last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                break; // Real `az` ran and failed (e.g. not logged in); do not fall through to other binaries
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = e.to_string();
             }
             Err(e) => {
                 last_err = e.to_string();
+                break;
             }
         }
     }

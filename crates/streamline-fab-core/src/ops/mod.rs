@@ -2,6 +2,7 @@
 
 pub mod acls;
 pub mod api;
+pub mod dag;
 pub mod describe;
 pub mod find;
 pub mod fs;

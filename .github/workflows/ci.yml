@@ -18,10 +18,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run streamline-fab tests
-        run: cargo test -p streamline-fab-core -p streamline-fab
-      - name: Run Clippy on streamline-fab
-        run: cargo clippy -p streamline-fab-core -p streamline-fab --all-targets -- -D warnings
+      - name: Run cross-platform crate tests
+        run: cargo test -p streamline-fab-core -p streamline-fab -p vercel-mcp -p azure-mcp -p aws-mcp-proxy -p web-fetch
+      - name: Run Clippy on cross-platform crates
+        run: cargo clippy -p streamline-fab-core -p streamline-fab -p vercel-mcp -p azure-mcp -p aws-mcp-proxy -p web-fetch --all-targets -- -D warnings
 
   workspace-macos:
     runs-on: macos-latest

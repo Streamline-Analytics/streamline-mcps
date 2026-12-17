@@ -150,19 +150,19 @@ pub async fn read_mcp_message<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Res
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body).await?;
             let body_slice = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
-            if let Ok(v) = serde_json::from_slice::<Value>(body_slice) {
-                if looks_like_rpc(&v) {
-                    return Ok(Some(v));
-                }
+            if let Ok(v) = serde_json::from_slice::<Value>(body_slice)
+                && looks_like_rpc(&v)
+            {
+                return Ok(Some(v));
             }
             continue;
         }
         if trimmed.starts_with('{') {
             let slice = line_buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&line_buf);
-            if let Ok(v) = serde_json::from_slice::<Value>(slice) {
-                if looks_like_rpc(&v) {
-                    return Ok(Some(v));
-                }
+            if let Ok(v) = serde_json::from_slice::<Value>(slice)
+                && looks_like_rpc(&v)
+            {
+                return Ok(Some(v));
             }
         }
         // Ignore stray non-JSON / non-RPC log lines

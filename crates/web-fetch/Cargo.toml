@@ -1,0 +1,17 @@
+[package]
+name = "web-fetch"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust SSRF-safe HTML-to-Markdown readability fetcher CLI & MCP server (replaces Python trafilatura)"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+mcp-common = { path = "../mcp-common" }
+reqwest = { workspace = true }
+scraper = "0.22"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }

@@ -8,6 +8,10 @@ members = [
     "crates/pbi-qa",
     "crates/streamline-fab-core",
     "crates/streamline-fab",
+    "crates/vercel-mcp",
+    "crates/azure-mcp",
+    "crates/aws-mcp-proxy",
+    "crates/web-fetch",
 ]
 
 [workspace.package]

@@ -137,24 +137,24 @@ pub fn save_generic_password(service: &str, account: &str, secret: &str) -> Resu
 /// and decoding hex-encoded blobs that `security find-generic-password -w` emits.
 pub fn load_generic_password(service: &str, account: &str) -> Result<String> {
     let first = load_single_raw(service, account)?;
-    if let Ok(header) = std::str::from_utf8(&first) {
-        if let Some(rest) = header.strip_prefix(CHUNK_MAGIC) {
-            let count: usize = rest
-                .trim_end_matches(':')
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Corrupt chunked Keychain header for {service}"))?;
-            if count == 0 || count > 64 {
-                bail!("Invalid chunk count {count} for Keychain service={service}");
-            }
-            let mut combined = Vec::with_capacity(count * MAX_CHUNK_BYTES);
-            for idx in 1..=count {
-                let part_service = format!("{service}#{idx}");
-                let part = load_single_raw(&part_service, account)?;
-                combined.extend_from_slice(&part);
-            }
-            return String::from_utf8(combined)
-                .map_err(|_| anyhow::anyhow!("Keychain item for {service} is not valid UTF-8"));
+    if let Ok(header) = std::str::from_utf8(&first)
+        && let Some(rest) = header.strip_prefix(CHUNK_MAGIC)
+    {
+        let count: usize = rest
+            .trim_end_matches(':')
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Corrupt chunked Keychain header for {service}"))?;
+        if count == 0 || count > 64 {
+            bail!("Invalid chunk count {count} for Keychain service={service}");
         }
+        let mut combined = Vec::with_capacity(count * MAX_CHUNK_BYTES);
+        for idx in 1..=count {
+            let part_service = format!("{service}#{idx}");
+            let part = load_single_raw(&part_service, account)?;
+            combined.extend_from_slice(&part);
+        }
+        return String::from_utf8(combined)
+            .map_err(|_| anyhow::anyhow!("Keychain item for {service} is not valid UTF-8"));
     }
     String::from_utf8(first)
         .map_err(|_| anyhow::anyhow!("Keychain item for {service} is not valid UTF-8"))

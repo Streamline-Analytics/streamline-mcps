@@ -1,6 +1,7 @@
 //! Pure-Rust Microsoft Fabric CLI & MCP Server (`streamline-fab`).
 //! 100% command & type parity with `microsoft/fabric-cli` `v1.9.0`.
 
+mod fabriciq;
 mod mcp;
 mod repl;
 
@@ -295,6 +296,20 @@ pub enum Commands {
     Extension,
     /// Start the native JSON-RPC 2.0 stdio MCP server for AI agents.
     Mcp,
+    /// Start the auto-refreshing Fabric IQ MCP stdio proxy (replaces static bearer token scripts).
+    #[command(name = "fabriciq-mcp")]
+    FabriciqMcp {
+        #[arg(long, default_value = fabriciq::DEFAULT_FABRICIQ_URL)]
+        url: String,
+        #[arg(long, default_value = fabriciq::DEFAULT_FABRICIQ_VARIANTS)]
+        variants: String,
+    },
+    /// Validate Fabric Data Pipeline DAGs (*.DataPipeline/pipeline-content.json) for Wait-0, cycles, broken deps, and Try-Catch swallows.
+    #[command(name = "dag-validate")]
+    DagValidate {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Show CLI and upstream parity version info.
     Version,
 }
@@ -590,6 +605,14 @@ async fn main() {
         Some(Commands::Mcp) => {
             if let Err(e) = mcp::run_mcp_server(ctx).await {
                 eprintln!("MCP server error: {}", e);
+                1
+            } else {
+                EXIT_CODE_SUCCESS
+            }
+        }
+        Some(Commands::FabriciqMcp { url, variants }) => {
+            if let Err(e) = fabriciq::run_fabriciq_proxy(ctx, url, variants).await {
+                eprintln!("FabricIQ proxy error: {}", e);
                 1
             } else {
                 EXIT_CODE_SUCCESS
@@ -1176,7 +1199,29 @@ pub async fn dispatch(
                 Ok(format_value(&val, false))
             }
         }
-        Commands::Mcp => Err(FabError::new(
+        Commands::DagValidate { path } => {
+            let report = ops::dag::validate_path(&path)?;
+            let val = serde_json::to_value(&report).unwrap();
+            if report.errors > 0 {
+                let rendered = format_value(&val, json_mode);
+                return Err(FabError::new(
+                    streamline_fab_core::ErrorCode::InvalidInput,
+                    format!(
+                        "DAG validation found {} error(s), {} warning(s):\n{}",
+                        report.errors, report.warnings, rendered
+                    ),
+                ));
+            }
+            if json_mode {
+                Ok(serde_json::to_string_pretty(&val).unwrap())
+            } else {
+                Ok(format!(
+                    "DAG OK: {} pipeline(s), {} activity(s), 0 errors, {} warning(s)",
+                    report.pipelines_scanned, report.activities_scanned, report.warnings
+                ))
+            }
+        }
+        Commands::Mcp | Commands::FabriciqMcp { .. } => Err(FabError::new(
             streamline_fab_core::ErrorCode::InvalidOperation,
             "Cannot start MCP server inside interactive REPL.",
         )),

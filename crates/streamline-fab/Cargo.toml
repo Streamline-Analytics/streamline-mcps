@@ -12,8 +12,10 @@ path = "src/main.rs"
 [dependencies]
 streamline-fab-core = { path = "../streamline-fab-core" }
 clap = { version = "4", features = ["derive", "env"] }
+reqwest = { workspace = true }
 rustyline = "15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "1"
 tokio = { version = "1", features = ["full"] }
+url = { workspace = true }
