@@ -7,11 +7,16 @@ description = "Pure-Rust SSRF-safe HTML-to-Markdown readability fetcher CLI & MC
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { version = "4", features = ["derive"] }
+chrono = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
 mcp-common = { path = "../mcp-common" }
 reqwest = { workspace = true }
 scraper = "0.22"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

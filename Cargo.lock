@@ -2597,12 +2597,15 @@ name = "web-fetch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "libc",
  "mcp-common",
  "reqwest",
  "scraper",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "url",
 ]
