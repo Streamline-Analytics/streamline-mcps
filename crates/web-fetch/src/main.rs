@@ -4,6 +4,7 @@
 //! with optional indirect prompt-injection firewalling via `streamline-guard` (Nemotron 3.5 Decision 8B).
 
 mod guard;
+mod search;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -77,6 +78,15 @@ struct Cli {
 enum Cmd {
     /// Run as a stdio JSON-RPC 2.0 MCP server
     Mcp,
+    /// Search the web via DeepSeek Search API with streamline-guard batch screening
+    Search {
+        /// One or more search queries
+        #[arg(required = true)]
+        queries: Vec<String>,
+        /// Maximum number of merged results (1..=16)
+        #[arg(long, default_value_t = 10)]
+        max_results: usize,
+    },
     /// Manage locally quarantined web pages (human-in-the-loop review & approval)
     Quarantine {
         #[command(subcommand)]
@@ -624,19 +634,54 @@ fn mcp_tools(guard_enabled: bool) -> Vec<ToolDef> {
         "Fetch a public HTTP/HTTPS web page and extract clean Markdown or plain text (SSRF-safe, strips nav/scripts/chrome)."
     };
 
-    let mut tools = vec![ToolDef::new(
-        "fetch_url",
-        fetch_desc,
-        json!({
-            "type": "object",
-            "required": ["url"],
-            "properties": {
-                "url": {"type": "string"},
-                "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown"},
-                "max_chars": {"type": "integer", "default": 24000, "maximum": 48000}
-            }
-        }),
-    )];
+    let search_desc = if guard_enabled {
+        "Search the web via DeepSeek Search API and automatically screen every returned result (URL, title, snippet, summary) through streamline-guard (/v1/guard/scan-batch) in one GPU pass before returning. High-confidence prompt injections are dropped; suspicious results are flagged. Use fetch_url to read full pages."
+    } else {
+        "Search the web via DeepSeek Search API and return titles, URLs, snippets, and summaries. Use fetch_url to read full pages."
+    };
+
+    let mut tools = vec![
+        ToolDef::new(
+            "web_search",
+            search_desc,
+            json!({
+                "type": "object",
+                "properties": {
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "One to ten search queries to run concurrently and merge round-robin"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Single search query (convenience alias when passing one query instead of queries)"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "default": 10,
+                        "minimum": 1,
+                        "maximum": 16,
+                        "description": "Maximum merged search results to return (default 10, max 16)"
+                    }
+                }
+            }),
+        ),
+        ToolDef::new(
+            "fetch_url",
+            fetch_desc,
+            json!({
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {"type": "string"},
+                    "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown"},
+                    "max_chars": {"type": "integer", "default": 24000, "maximum": 48000}
+                }
+            }),
+        ),
+    ];
 
     if guard_enabled {
         tools.push(ToolDef::new(
@@ -783,6 +828,36 @@ async fn main() -> Result<()> {
                 let guard_cfg = guard_cfg.clone();
                 async move {
                     match name.as_str() {
+                        "web_search" => {
+                            let mut queries: Vec<String> = Vec::new();
+                            if let Some(arr) = args.get("queries").and_then(|v| v.as_array()) {
+                                for q in arr {
+                                    if let Some(s) = q.as_str() {
+                                        queries.push(s.to_string());
+                                    }
+                                }
+                            }
+                            if queries.is_empty() {
+                                if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
+                                    queries.push(q.to_string());
+                                }
+                            }
+                            if queries.is_empty() {
+                                return ToolResult::error(
+                                    "Missing required parameter 'queries' (array of strings) or 'query' (string)",
+                                );
+                            }
+                            let max_results = args
+                                .get("max_results")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(search::DEFAULT_RESULTS as u64)
+                                .clamp(1, search::MAX_RESULTS as u64)
+                                as usize;
+                            match search::run_web_search(&queries, max_results, guard_cfg.as_deref()).await {
+                                Ok(val) => ToolResult::json(&val),
+                                Err(e) => ToolResult::error(e.to_string()),
+                            }
+                        }
                         "fetch_url" => {
                             let Some(u) = args.get("url").and_then(|v| v.as_str()) else {
                                 return ToolResult::error("Missing required parameter 'url'");
@@ -819,6 +894,16 @@ async fn main() -> Result<()> {
             },
         )
         .await;
+    }
+
+    if let Some(Cmd::Search {
+        queries,
+        max_results,
+    }) = &cli.cmd
+    {
+        let out = search::run_web_search(queries, *max_results, guard_cfg.as_deref()).await?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
     }
 
     let Some(u) = cli.url else {

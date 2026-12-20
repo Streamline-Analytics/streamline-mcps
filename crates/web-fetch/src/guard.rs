@@ -19,6 +19,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MAX_GUARD_RESPONSE_BYTES: usize = 64 * 1024; // 64 KiB
+const MAX_GUARD_BATCH_RESPONSE_BYTES: usize = 256 * 1024; // 256 KiB
+const MAX_BATCH_SCAN_ITEMS: usize = 16;
 const MAX_QUARANTINE_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_QUARANTINE_FILES: usize = 500;
 const BLOCK_APPROVAL_TTL_SECS: i64 = 900; // 15 minutes
@@ -109,6 +111,10 @@ impl GuardConfig {
 
     pub fn scan_endpoint(&self) -> String {
         format!("{}/v1/guard/scan", self.guard_url.trim_end_matches('/'))
+    }
+
+    pub fn scan_batch_endpoint(&self) -> String {
+        format!("{}/v1/guard/scan-batch", self.guard_url.trim_end_matches('/'))
     }
 }
 
@@ -376,6 +382,137 @@ pub async fn scan_with_guard(
         .validate_and_normalize()
         .map_err(|e| GuardScanError::RejectedOrMalformed(e.to_string()))?;
     Ok(parsed)
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchScanItem {
+    pub url: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuardBatchResponse {
+    results: Vec<GuardScanResult>,
+}
+
+/// Screen a batch of untrusted items in packed GPU forward passes via `/v1/guard/scan-batch`.
+///
+/// Chunks automatically at `MAX_BATCH_SCAN_ITEMS` (16). Falls back to per-item `/v1/guard/scan`
+/// if the server returns 404/405/413/501 (older guard build or oversized combined batch).
+pub async fn scan_batch_with_guard(
+    cfg: &GuardConfig,
+    items: &[BatchScanItem],
+) -> std::result::Result<Vec<GuardScanResult>, GuardScanError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() == 1 {
+        let one = scan_with_guard(cfg, &items[0].url, "", &items[0].content, &[]).await?;
+        return Ok(vec![one]);
+    }
+
+    let mut all_results = Vec::with_capacity(items.len());
+    for chunk in items.chunks(MAX_BATCH_SCAN_ITEMS) {
+        match scan_batch_chunk(cfg, chunk).await {
+            Ok(res) => all_results.extend(res),
+            Err(BatchChunkError::FallbackToSingle) => {
+                for item in chunk {
+                    let one = scan_with_guard(cfg, &item.url, "", &item.content, &[]).await?;
+                    all_results.push(one);
+                }
+            }
+            Err(BatchChunkError::Fatal(e)) => return Err(e),
+        }
+    }
+    Ok(all_results)
+}
+
+enum BatchChunkError {
+    FallbackToSingle,
+    Fatal(GuardScanError),
+}
+
+async fn scan_batch_chunk(
+    cfg: &GuardConfig,
+    chunk: &[BatchScanItem],
+) -> std::result::Result<Vec<GuardScanResult>, BatchChunkError> {
+    let payload_items: Vec<serde_json::Value> = chunk
+        .iter()
+        .map(|item| {
+            json!({
+                "content": item.content,
+                "source_url": redact_url_for_notice(&item.url),
+                "mode": "web_content",
+                "flag_threshold": cfg.flag_threshold,
+                "block_threshold": cfg.block_threshold,
+            })
+        })
+        .collect();
+
+    let mut resp = cfg
+        .http_client
+        .post(cfg.scan_batch_endpoint())
+        .json(&json!({ "items": payload_items }))
+        .send()
+        .await
+        .map_err(|e| {
+            BatchChunkError::Fatal(GuardScanError::Unreachable(format!(
+                "Failed to reach streamline-guard batch endpoint: {e}"
+            )))
+        })?;
+
+    let status = resp.status();
+    let mut body = Vec::new();
+    while let Some(bytes) = resp.chunk().await.map_err(|e| {
+        BatchChunkError::Fatal(GuardScanError::Unreachable(format!(
+            "Guard batch stream read error: {e}"
+        )))
+    })? {
+        if body.len() + bytes.len() > MAX_GUARD_BATCH_RESPONSE_BYTES {
+            return Err(BatchChunkError::Fatal(
+                GuardScanError::RejectedOrMalformed(
+                    "streamline-guard batch response exceeded 256 KiB cap".into(),
+                ),
+            ));
+        }
+        body.extend_from_slice(&bytes);
+    }
+
+    if !status.is_success() {
+        let code = status.as_u16();
+        if matches!(code, 404 | 405 | 413 | 501) {
+            return Err(BatchChunkError::FallbackToSingle);
+        }
+        let snippet = truncate_safe(&String::from_utf8_lossy(&body), 256);
+        let msg = format!("streamline-guard batch returned HTTP {code}: {snippet}");
+        return if status.is_server_error() {
+            Err(BatchChunkError::Fatal(GuardScanError::Unreachable(msg)))
+        } else {
+            Err(BatchChunkError::Fatal(
+                GuardScanError::RejectedOrMalformed(msg),
+            ))
+        };
+    }
+
+    let mut parsed: GuardBatchResponse = serde_json::from_slice(&body).map_err(|e| {
+        BatchChunkError::Fatal(GuardScanError::RejectedOrMalformed(format!(
+            "Invalid streamline-guard batch JSON: {e}"
+        )))
+    })?;
+    if parsed.results.len() != chunk.len() {
+        return Err(BatchChunkError::Fatal(
+            GuardScanError::RejectedOrMalformed(format!(
+                "streamline-guard batch result count mismatch: expected {}, got {}",
+                chunk.len(),
+                parsed.results.len()
+            )),
+        ));
+    }
+    for r in &mut parsed.results {
+        r.validate_and_normalize()
+            .map_err(|e| BatchChunkError::Fatal(GuardScanError::RejectedOrMalformed(e.to_string())))?;
+    }
+    Ok(parsed.results)
 }
 
 fn prune_old_quarantine_files(quarantine_dir: &Path) {
