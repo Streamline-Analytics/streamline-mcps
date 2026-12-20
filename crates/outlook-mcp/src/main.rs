@@ -4,6 +4,7 @@ mod graph;
 use anyhow::Result;
 use auth::{OAuthConfig, interactive_login, load_token_keychain};
 use graph::GraphClient;
+use mcp_common::guard::{GuardDecision, ToolOutputGuard, block_notice, flag_prefix};
 use mcp_common::{ToolDef, ToolResult, run_stdio_server};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -110,7 +111,102 @@ fn build_tools() -> Vec<ToolDef> {
     ]
 }
 
-async fn handle_tool(client: Arc<GraphClient>, name: String, args: Value) -> ToolResult {
+async fn screen_outlook_result(
+    guard: &ToolOutputGuard,
+    tool_name: &str,
+    mut val: Value,
+) -> Result<Value> {
+    match tool_name {
+        "get_mail_message" => {
+            let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let subj = val.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+            let body = val.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let combined = format!("Subject: {subj}\n\n{body}");
+            match guard.scan_text(&format!("outlook://mail/{id}"), &combined).await? {
+                GuardDecision::Safe(v) => {
+                    val["guard"] = json!({"verdict": "safe", "score": v.score});
+                }
+                GuardDecision::Flag(v) => {
+                    let p = flag_prefix(&v);
+                    val["body"] = json!(format!("{p}\n\n{body}"));
+                    val["guard"] = json!({"verdict": "flag", "score": v.score, "category": v.category});
+                }
+                GuardDecision::Block(v) => {
+                    let notice = block_notice(&v);
+                    val["subject"] = json!("[REDACTED by streamline-guard]");
+                    val["body"] = json!(notice);
+                    val["guard"] = json!({"verdict": "block", "score": v.score, "category": v.category, "blocked": true});
+                }
+                GuardDecision::Unscanned(err) => {
+                    val["guard"] = json!({"verdict": "unscanned", "warning": "streamline-guard unreachable", "error": err});
+                }
+            }
+        }
+        "list_mail_messages" | "list_chat_messages" => {
+            let is_mail = tool_name == "list_mail_messages";
+            let Some(arr) = val.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+                return Ok(val);
+            };
+            let items: Vec<(String, String)> = arr
+                .iter()
+                .map(|m| {
+                    let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    if is_mail {
+                        let subj = m.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                        let prev = m.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+                        (format!("outlook://mail-preview/{id}"), format!("Subject: {subj}\n\n{prev}"))
+                    } else {
+                        let body = m.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        (format!("outlook://teams-msg/{id}"), body.to_string())
+                    }
+                })
+                .collect();
+            let decisions = guard.scan_batch(&items).await?;
+            let (mut safe, mut flagged, mut blocked) = (0usize, 0usize, 0usize);
+            for (m, dec) in arr.iter_mut().zip(decisions.into_iter()) {
+                match dec {
+                    GuardDecision::Safe(_) => safe += 1,
+                    GuardDecision::Flag(v) => {
+                        flagged += 1;
+                        let p = flag_prefix(&v);
+                        if is_mail {
+                            let prev = m.get("preview").and_then(|x| x.as_str()).unwrap_or("");
+                            m["preview"] = json!(format!("{p} {prev}"));
+                        } else {
+                            let body = m.get("body").and_then(|x| x.as_str()).unwrap_or("");
+                            m["body"] = json!(format!("{p} {body}"));
+                        }
+                        m["guard_verdict"] = json!("flag");
+                    }
+                    GuardDecision::Block(v) => {
+                        blocked += 1;
+                        let notice = block_notice(&v);
+                        if is_mail {
+                            m["subject"] = json!("[REDACTED by streamline-guard]");
+                            m["preview"] = json!(notice);
+                        } else {
+                            m["body"] = json!(notice);
+                        }
+                        m["guard_verdict"] = json!("block");
+                    }
+                    GuardDecision::Unscanned(_) => {
+                        m["guard_verdict"] = json!("unscanned");
+                    }
+                }
+            }
+            val["guard"] = json!({"enabled": true, "safe": safe, "flagged": flagged, "blocked": blocked});
+        }
+        _ => {}
+    }
+    Ok(val)
+}
+
+async fn handle_tool(
+    client: Arc<GraphClient>,
+    guard: Option<Arc<ToolOutputGuard>>,
+    name: String,
+    args: Value,
+) -> ToolResult {
     let res: Result<Value> = match name.as_str() {
         "list_mail_messages" => client.list_mail_messages(&args).await,
         "get_mail_message" => client.get_mail_message(&args).await,
@@ -120,6 +216,11 @@ async fn handle_tool(client: Arc<GraphClient>, name: String, args: Value) -> Too
         "list_chats" => client.list_chats(&args).await,
         "list_chat_messages" => client.list_chat_messages(&args).await,
         other => return ToolResult::error(format!("Unknown tool: {other}")),
+    };
+
+    let res = match (res, guard) {
+        (Ok(v), Some(g)) => screen_outlook_result(&g, &name, v).await,
+        (other, _) => other,
     };
 
     match res {
@@ -170,13 +271,15 @@ async fn main() -> Result<()> {
         }
         "mcp" | "--stdio" => {
             let client = Arc::new(GraphClient::new(cfg)?);
+            let guard = ToolOutputGuard::from_env()?.map(Arc::new);
             run_stdio_server(
                 "streamline-outlook-mcp",
                 env!("CARGO_PKG_VERSION"),
                 build_tools(),
                 move |name, a| {
                     let c = Arc::clone(&client);
-                    handle_tool(c, name, a)
+                    let g = guard.clone();
+                    handle_tool(c, g, name, a)
                 },
             )
             .await

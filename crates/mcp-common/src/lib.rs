@@ -1,3 +1,5 @@
+#[cfg(feature = "guard")]
+pub mod guard;
 pub mod keychain;
 
 use anyhow::{Result, bail};

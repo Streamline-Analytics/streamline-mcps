@@ -3,6 +3,7 @@ mod jira;
 
 use anyhow::{Result, bail};
 use jira::{JiraClient, JiraCreds, save_keychain, validate_base_url};
+use mcp_common::guard::{GuardDecision, ToolOutputGuard, block_notice, flag_prefix};
 use mcp_common::{ToolDef, ToolResult, run_stdio_server};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -171,7 +172,127 @@ fn build_tools() -> Vec<ToolDef> {
     ]
 }
 
-async fn handle_tool(client: Arc<JiraClient>, name: String, args: Value) -> ToolResult {
+async fn screen_jira_result(
+    guard: &ToolOutputGuard,
+    tool_name: &str,
+    mut val: Value,
+) -> Result<Value> {
+    match tool_name {
+        "get_issue" => {
+            let key = val.get("key").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+            let summary = val.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = val.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let mut items = vec![(
+                format!("jira://issue/{key}"),
+                format!("Summary: {summary}\n\n{desc}"),
+            )];
+            let comment_count = val
+                .get("comments")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if let Some(comments) = val.get("comments").and_then(|v| v.as_array()) {
+                for (idx, c) in comments.iter().enumerate() {
+                    let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let body = c.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    items.push((
+                        format!("jira://issue/{key}/comment/{}", if cid.is_empty() { idx.to_string() } else { cid.to_string() }),
+                        body.to_string(),
+                    ));
+                }
+            }
+            let decisions = guard.scan_batch(&items).await?;
+            let mut iter = decisions.into_iter();
+            let (mut safe, mut flagged, mut blocked) = (0usize, 0usize, 0usize);
+            if let Some(dec) = iter.next() {
+                match dec {
+                    GuardDecision::Safe(_) => safe += 1,
+                    GuardDecision::Flag(v) => {
+                        flagged += 1;
+                        let p = flag_prefix(&v);
+                        let d = val.get("description").and_then(|x| x.as_str()).unwrap_or("");
+                        val["description"] = json!(format!("{p}\n\n{d}"));
+                    }
+                    GuardDecision::Block(v) => {
+                        blocked += 1;
+                        val["description"] = json!(block_notice(&v));
+                    }
+                    GuardDecision::Unscanned(_) => {}
+                }
+            }
+            if comment_count > 0 {
+                if let Some(comments) = val.get_mut("comments").and_then(|v| v.as_array_mut()) {
+                    for (c, dec) in comments.iter_mut().zip(iter) {
+                        match dec {
+                            GuardDecision::Safe(_) => safe += 1,
+                            GuardDecision::Flag(v) => {
+                                flagged += 1;
+                                let p = flag_prefix(&v);
+                                let body = c.get("body").and_then(|x| x.as_str()).unwrap_or("");
+                                c["body"] = json!(format!("{p}\n\n{body}"));
+                                c["guard_verdict"] = json!("flag");
+                            }
+                            GuardDecision::Block(v) => {
+                                blocked += 1;
+                                c["body"] = json!(block_notice(&v));
+                                c["guard_verdict"] = json!("block");
+                            }
+                            GuardDecision::Unscanned(_) => {
+                                c["guard_verdict"] = json!("unscanned");
+                            }
+                        }
+                    }
+                }
+            }
+            val["guard"] = json!({"enabled": true, "safe": safe, "flagged": flagged, "blocked": blocked});
+        }
+        "search" => {
+            let Some(issues) = val.get_mut("issues").and_then(|v| v.as_array_mut()) else {
+                return Ok(val);
+            };
+            let items: Vec<(String, String)> = issues
+                .iter()
+                .map(|iss| {
+                    let key = iss.get("key").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    let summary = iss.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                    (format!("jira://search/{key}"), summary.to_string())
+                })
+                .collect();
+            let decisions = guard.scan_batch(&items).await?;
+            let (mut safe, mut flagged, mut blocked) = (0usize, 0usize, 0usize);
+            for (iss, dec) in issues.iter_mut().zip(decisions.into_iter()) {
+                match dec {
+                    GuardDecision::Safe(_) => safe += 1,
+                    GuardDecision::Flag(v) => {
+                        flagged += 1;
+                        let p = flag_prefix(&v);
+                        let s = iss.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+                        iss["summary"] = json!(format!("{p} {s}"));
+                        iss["guard_verdict"] = json!("flag");
+                    }
+                    GuardDecision::Block(v) => {
+                        blocked += 1;
+                        iss["summary"] = json!(block_notice(&v));
+                        iss["guard_verdict"] = json!("block");
+                    }
+                    GuardDecision::Unscanned(_) => {
+                        iss["guard_verdict"] = json!("unscanned");
+                    }
+                }
+            }
+            val["guard"] = json!({"enabled": true, "safe": safe, "flagged": flagged, "blocked": blocked});
+        }
+        _ => {}
+    }
+    Ok(val)
+}
+
+async fn handle_tool(
+    client: Arc<JiraClient>,
+    guard: Option<Arc<ToolOutputGuard>>,
+    name: String,
+    args: Value,
+) -> ToolResult {
     let res: Result<Value> = match name.as_str() {
         "whoami" => client.whoami().await,
         "search" => {
@@ -256,6 +377,11 @@ async fn handle_tool(client: Arc<JiraClient>, name: String, args: Value) -> Tool
         other => return ToolResult::error(format!("Unknown tool: {other}")),
     };
 
+    let res = match (res, guard) {
+        (Ok(val), Some(g)) => screen_jira_result(&g, &name, val).await,
+        (other, _) => other,
+    };
+
     match res {
         Ok(val) => ToolResult::json(&val),
         Err(e) => ToolResult::error(format!("{e:#}")),
@@ -337,13 +463,15 @@ async fn main() -> Result<()> {
         "mcp" | "--stdio" => {
             let creds = JiraCreds::load()?;
             let client = Arc::new(JiraClient::new(creds)?);
+            let guard = ToolOutputGuard::from_env()?.map(Arc::new);
             run_stdio_server(
                 "streamline-jira-mcp",
                 env!("CARGO_PKG_VERSION"),
                 build_tools(),
                 move |name, a| {
                     let c = Arc::clone(&client);
-                    handle_tool(c, name, a)
+                    let g = guard.clone();
+                    handle_tool(c, g, name, a)
                 },
             )
             .await
