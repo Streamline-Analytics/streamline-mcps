@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 use crate::auth::{OAuthConfig, TokenManager};
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+const DIRECT_ATTACHMENT_LIMIT: usize = 3 * 1024 * 1024; // 3 MiB raw (Graph fileAttachment limit)
+const MAX_UPLOAD_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024; // 25 MiB safety cap
+const UPLOAD_CHUNK_BYTES: usize = 320 * 1024 * 10; // 3.125 MiB (Graph requires multiples of 320 KiB)
 
 #[derive(Clone)]
 pub struct GraphClient {
@@ -182,6 +187,80 @@ pub fn strip_html(html: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("csv") => "text/csv",
+        Some("txt") | Some("log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("html") | Some("htm") => "text/html",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_text_attachment(name: &str, content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.starts_with("text/")
+        || ct == "application/json"
+        || ct == "application/xml"
+        || ct == "application/csv"
+        || ct.ends_with("+json")
+        || ct.ends_with("+xml")
+    {
+        return true;
+    }
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "txt" | "md" | "csv" | "tsv" | "json" | "jsonl" | "xml" | "html" | "htm" | "log"
+                | "sql" | "yaml" | "yml" | "eml" | "py" | "js" | "ts" | "rs" | "sh"
+        )
+    )
 }
 
 fn format_recipients(arr: Option<&Vec<Value>>) -> Vec<String> {
@@ -432,6 +511,60 @@ impl GraphClient {
         }))
     }
 
+    pub async fn create_draft(&self, args: &Value) -> Result<Value> {
+        let subject = args
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("subject is required"))?;
+        let body = args
+            .get("body")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("body is required"))?;
+        let ctype = if args
+            .get("content_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("html"))
+        {
+            "HTML"
+        } else {
+            "Text"
+        };
+
+        let mut msg = json!({
+            "subject": subject,
+            "body": { "contentType": ctype, "content": body }
+        });
+        if let Some(to) = args.get("to").map(to_graph_recipients) {
+            if !to.is_empty() {
+                msg["toRecipients"] = json!(to);
+            }
+        }
+        if let Some(cc) = args.get("cc").map(to_graph_recipients) {
+            if !cc.is_empty() {
+                msg["ccRecipients"] = json!(cc);
+            }
+        }
+        if let Some(bcc) = args.get("bcc").map(to_graph_recipients) {
+            if !bcc.is_empty() {
+                msg["bccRecipients"] = json!(bcc);
+            }
+        }
+
+        let u = build_graph_url(&["me", "messages"])?;
+        let draft = self.call(Method::POST, u.as_str(), Some(msg), &[]).await?;
+
+        Ok(json!({
+            "ok": true,
+            "draftId": draft["id"],
+            "subject": draft["subject"],
+            "to": format_recipients(draft.get("toRecipients").and_then(|v| v.as_array())),
+            "cc": format_recipients(draft.get("ccRecipients").and_then(|v| v.as_array())),
+            "bcc": format_recipients(draft.get("bccRecipients").and_then(|v| v.as_array())),
+            "isDraft": draft["isDraft"],
+            "webLink": draft["webLink"]
+        }))
+    }
+
     pub async fn send_mail(&self, args: &Value) -> Result<Value> {
         let to = args.get("to").map(to_graph_recipients).unwrap_or_default();
         if to.is_empty() {
@@ -515,6 +648,9 @@ impl GraphClient {
         if let Some(cc) = args.get("cc") {
             patch.insert("ccRecipients".into(), json!(to_graph_recipients(cc)));
         }
+        if let Some(bcc) = args.get("bcc") {
+            patch.insert("bccRecipients".into(), json!(to_graph_recipients(bcc)));
+        }
         if let Some(cats) = args.get("categories").and_then(|v| v.as_array()) {
             patch.insert("categories".into(), json!(cats));
         }
@@ -536,7 +672,12 @@ impl GraphClient {
         }))
     }
 
-    pub async fn create_reply_all_draft(&self, args: &Value) -> Result<Value> {
+    async fn create_thread_draft(
+        &self,
+        action: &str,
+        args: &Value,
+        allow_recipients: bool,
+    ) -> Result<Value> {
         let id = args
             .get("message_id")
             .and_then(|v| v.as_str())
@@ -549,24 +690,25 @@ impl GraphClient {
             bail!("Pass either `body` or `comment`, not both");
         }
 
-        let create_body = if let Some(c) = comment {
-            json!({ "comment": c })
-        } else {
-            json!({})
-        };
+        let mut create_obj = serde_json::Map::new();
+        if let Some(c) = comment {
+            create_obj.insert("comment".into(), json!(c));
+        }
+        if allow_recipients {
+            if let Some(to) = args.get("to").map(to_graph_recipients) {
+                if !to.is_empty() {
+                    create_obj.insert("toRecipients".into(), json!(to));
+                }
+            }
+        }
 
-        let create_u = build_graph_url(&["me", "messages", seg, "createReplyAll"])?;
+        let create_u = build_graph_url(&["me", "messages", seg, action])?;
         let mut draft = self
-            .call(Method::POST, create_u.as_str(), Some(create_body), &[])
+            .call(Method::POST, create_u.as_str(), Some(Value::Object(create_obj)), &[])
             .await?;
 
+        let mut patch = serde_json::Map::new();
         if let Some(reply_body) = reply_body {
-            let draft_id = draft
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("Draft missing id"))?
-                .to_string();
-            let draft_seg = validate_segment(&draft_id, "draft_id")?;
             let existing = draft
                 .pointer("/body/content")
                 .and_then(|v| v.as_str())
@@ -588,14 +730,30 @@ impl GraphClient {
                 format!("<div style=\"font-family:Calibri,Arial,sans-serif;font-size:11pt\">{escaped}</div><br>")
             };
             let merged = merge_reply_html(&formatted_reply, existing, existing_is_html);
+            patch.insert("body".into(), json!({ "contentType": "HTML", "content": merged }));
+        }
+        if allow_recipients {
+            if let Some(cc) = args.get("cc").map(to_graph_recipients) {
+                if !cc.is_empty() {
+                    patch.insert("ccRecipients".into(), json!(cc));
+                }
+            }
+            if let Some(bcc) = args.get("bcc").map(to_graph_recipients) {
+                if !bcc.is_empty() {
+                    patch.insert("bccRecipients".into(), json!(bcc));
+                }
+            }
+        }
+        if !patch.is_empty() {
+            let draft_id = draft
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Draft missing id"))?
+                .to_string();
+            let draft_seg = validate_segment(&draft_id, "draft_id")?;
             let patch_u = build_graph_url(&["me", "messages", draft_seg])?;
             draft = self
-                .call(
-                    Method::PATCH,
-                    patch_u.as_str(),
-                    Some(json!({ "body": { "contentType": "HTML", "content": merged } })),
-                    &[],
-                )
+                .call(Method::PATCH, patch_u.as_str(), Some(Value::Object(patch)), &[])
                 .await?;
         }
 
@@ -605,8 +763,255 @@ impl GraphClient {
             "subject": draft["subject"],
             "to": format_recipients(draft.get("toRecipients").and_then(|v| v.as_array())),
             "cc": format_recipients(draft.get("ccRecipients").and_then(|v| v.as_array())),
+            "bcc": format_recipients(draft.get("bccRecipients").and_then(|v| v.as_array())),
+            "isDraft": draft["isDraft"],
             "webLink": draft["webLink"]
         }))
+    }
+
+    pub async fn create_reply_draft(&self, args: &Value) -> Result<Value> {
+        self.create_thread_draft("createReply", args, false).await
+    }
+
+    pub async fn create_reply_all_draft(&self, args: &Value) -> Result<Value> {
+        self.create_thread_draft("createReplyAll", args, false).await
+    }
+
+    pub async fn create_forward_draft(&self, args: &Value) -> Result<Value> {
+        self.create_thread_draft("createForward", args, true).await
+    }
+
+    pub async fn send_draft(&self, args: &Value) -> Result<Value> {
+        let id = args
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("message_id is required"))?;
+        let seg = validate_segment(id, "message_id")?;
+        let u = build_graph_url(&["me", "messages", seg, "send"])?;
+        self.call(Method::POST, u.as_str(), None, &[]).await?;
+        Ok(json!({ "ok": true, "sent": true, "messageId": seg }))
+    }
+
+    pub async fn mail_attachments(&self, args: &Value) -> Result<Value> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("action is required (list, download, or add)"))?;
+        let id = args
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("message_id is required"))?;
+        let seg = validate_segment(id, "message_id")?;
+
+        match action {
+            "list" => {
+                let mut u = build_graph_url(&["me", "messages", seg, "attachments"])?;
+                u.query_pairs_mut().append_pair(
+                    "$select",
+                    "id,name,contentType,size,isInline,lastModifiedDateTime",
+                );
+                let raw = self.call(Method::GET, u.as_str(), None, &[]).await?;
+                let items: Vec<Value> = raw
+                    .get("value")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                json!({
+                                    "id": a["id"],
+                                    "odataType": a["@odata.type"],
+                                    "name": a["name"],
+                                    "contentType": a["contentType"],
+                                    "size": a["size"],
+                                    "isInline": a["isInline"],
+                                    "lastModifiedDateTime": a["lastModifiedDateTime"]
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({ "messageId": seg, "count": items.len(), "attachments": items }))
+            }
+            "download" => {
+                let att_id = args
+                    .get("attachment_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("attachment_id is required for action='download'"))?;
+                let att_seg = validate_segment(att_id, "attachment_id")?;
+                let u = build_graph_url(&["me", "messages", seg, "attachments", att_seg])?;
+                let raw = self.call(Method::GET, u.as_str(), None, &[]).await?;
+                let otype = raw.get("@odata.type").and_then(|v| v.as_str()).unwrap_or("");
+                let name = raw
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("attachment");
+                let ctype = raw
+                    .get("contentType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream");
+                let b64 = raw.get("contentBytes").and_then(|v| v.as_str()).ok_or_else(|| {
+                    anyhow!(
+                        "Attachment {name:?} ({otype}) has no contentBytes (only fileAttachment downloads are supported)"
+                    )
+                })?;
+                let bytes = B64
+                    .decode(b64)
+                    .context("Failed to base64-decode attachment contentBytes")?;
+
+                let dest: PathBuf = if let Some(sp) =
+                    args.get("save_path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+                {
+                    PathBuf::from(sp.trim())
+                } else {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                    let dir = PathBuf::from(home).join(".cache/outlook-attachments");
+                    let short_id: String = att_seg
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(8)
+                        .collect();
+                    let safe_name = sanitize_filename(name);
+                    dir.join(format!("{short_id}_{safe_name}"))
+                };
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("Failed to create directory {}", parent.display())
+                    })?;
+                }
+                std::fs::write(&dest, &bytes)
+                    .with_context(|| format!("Failed to write {}", dest.display()))?;
+
+                let mut res = json!({
+                    "ok": true,
+                    "messageId": seg,
+                    "attachmentId": att_seg,
+                    "name": name,
+                    "contentType": ctype,
+                    "size": bytes.len(),
+                    "savedPath": dest.to_string_lossy()
+                });
+                if is_text_attachment(name, ctype) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let preview: String = text.chars().take(16_000).collect();
+                    res["textPreview"] = json!(preview);
+                    res["textTruncated"] = json!(text.chars().count() > 16_000);
+                }
+                Ok(res)
+            }
+            "add" => {
+                let fp = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("file_path is required for action='add'"))?;
+                let path = Path::new(fp.trim());
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("Failed to read file {}", path.display()))?;
+                if bytes.len() > MAX_UPLOAD_ATTACHMENT_BYTES {
+                    bail!(
+                        "File {} is {} bytes, exceeding the 25 MiB attachment limit",
+                        path.display(),
+                        bytes.len()
+                    );
+                }
+                let att_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| {
+                        sanitize_filename(
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("attachment"),
+                        )
+                    });
+                let ctype = args
+                    .get("content_type")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| guess_content_type(path));
+
+                if bytes.len() <= DIRECT_ATTACHMENT_LIMIT {
+                    let payload = json!({
+                        "@odata.type": "#microsoft.graph.fileAttachment",
+                        "name": att_name,
+                        "contentType": ctype,
+                        "contentBytes": B64.encode(&bytes)
+                    });
+                    let u = build_graph_url(&["me", "messages", seg, "attachments"])?;
+                    let created = self.call(Method::POST, u.as_str(), Some(payload), &[]).await?;
+                    Ok(json!({
+                        "ok": true,
+                        "messageId": seg,
+                        "attachmentId": created["id"],
+                        "name": created["name"],
+                        "contentType": created["contentType"],
+                        "size": created["size"]
+                    }))
+                } else {
+                    // Graph large attachment upload session (3 MiB - 25 MiB)
+                    let session_u = build_graph_url(&[
+                        "me",
+                        "messages",
+                        seg,
+                        "attachments",
+                        "createUploadSession",
+                    ])?;
+                    let session_body = json!({
+                        "AttachmentItem": {
+                            "attachmentType": "file",
+                            "name": att_name,
+                            "size": bytes.len(),
+                            "contentType": ctype
+                        }
+                    });
+                    let session = self
+                        .call(Method::POST, session_u.as_str(), Some(session_body), &[])
+                        .await?;
+                    let upload_url = session
+                        .get("uploadUrl")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("createUploadSession response missing uploadUrl"))?;
+                    let chunk_size = UPLOAD_CHUNK_BYTES;
+                    let total = bytes.len();
+                    let mut offset = 0usize;
+                    while offset < total {
+                        let end = (offset + chunk_size).min(total);
+                        let chunk = bytes[offset..end].to_vec();
+                        let range = format!("bytes {offset}-{}/{total}", end - 1);
+                        let resp = self
+                            .http
+                            .put(upload_url)
+                            .header("Content-Type", "application/octet-stream")
+                            .header("Content-Range", range)
+                            .body(chunk)
+                            .send()
+                            .await
+                            .context("Upload session chunk PUT failed")?;
+                        let status = resp.status();
+                        if !status.is_success() {
+                            let body_txt = resp.text().await.unwrap_or_default();
+                            bail!(
+                                "Graph upload session HTTP {}: {}",
+                                status.as_u16(),
+                                body_txt.chars().take(1000).collect::<String>()
+                            );
+                        }
+                        offset = end;
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "messageId": seg,
+                        "name": att_name,
+                        "contentType": ctype,
+                        "size": total,
+                        "uploadSession": true
+                    }))
+                }
+            }
+            other => bail!("Invalid action {other:?}: expected list, download, or add"),
+        }
     }
 
     pub async fn list_chats(&self, args: &Value) -> Result<Value> {
@@ -722,5 +1127,20 @@ mod tests {
         let plain = merge_reply_html("<div>New</div>", "<script>alert(1)</script>", false);
         assert!(plain.contains("&lt;script&gt;"));
         assert!(!plain.contains("<script>"));
+    }
+
+    #[test]
+    fn sanitize_filename_strips_traversal_and_control_chars() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename(".."), "attachment");
+        assert_eq!(sanitize_filename("Q1:Report\n.pdf"), "Q1_Report_.pdf");
+    }
+
+    #[test]
+    fn content_type_and_text_detection_work() {
+        assert_eq!(guess_content_type(Path::new("report.pdf")), "application/pdf");
+        assert_eq!(guess_content_type(Path::new("data.CSV")), "text/csv");
+        assert!(is_text_attachment("notes.md", "application/octet-stream"));
+        assert!(!is_text_attachment("chart.png", "image/png"));
     }
 }

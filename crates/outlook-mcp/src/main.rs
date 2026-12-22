@@ -37,6 +37,22 @@ fn build_tools() -> Vec<ToolDef> {
             }),
         ),
         ToolDef::new(
+            "create_draft",
+            "Create a new standalone Outlook email draft in the Drafts folder (does not send).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Recipient email addresses" },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "bcc": { "type": "array", "items": { "type": "string" } },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "content_type": { "type": "string", "enum": ["text", "html"], "description": "Default: text" }
+                },
+                "required": ["subject", "body"]
+            }),
+        ),
+        ToolDef::new(
             "send_mail",
             "Send a new Outlook email.",
             json!({
@@ -66,7 +82,22 @@ fn build_tools() -> Vec<ToolDef> {
                     "content_type": { "type": "string", "enum": ["text", "html"], "description": "Default: text" },
                     "to": { "type": "array", "items": { "type": "string" } },
                     "cc": { "type": "array", "items": { "type": "string" } },
+                    "bcc": { "type": "array", "items": { "type": "string" } },
                     "categories": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["message_id"]
+            }),
+        ),
+        ToolDef::new(
+            "create_reply_draft",
+            "Create a 1-on-1 reply draft to the sender only (not reply-all). Pass body OR comment (not both) to prepend your reply above the quoted thread.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "description": "Original message ID to reply to" },
+                    "body": { "type": "string", "description": "Reply text/HTML to prepend above the quoted email" },
+                    "content_type": { "type": "string", "enum": ["text", "html"], "description": "Default: text" },
+                    "comment": { "type": "string", "description": "Optional simple Graph reply comment (mutually exclusive with body)" }
                 },
                 "required": ["message_id"]
             }),
@@ -83,6 +114,51 @@ fn build_tools() -> Vec<ToolDef> {
                     "comment": { "type": "string", "description": "Optional simple Graph reply comment (mutually exclusive with body)" }
                 },
                 "required": ["message_id"]
+            }),
+        ),
+        ToolDef::new(
+            "create_forward_draft",
+            "Create a forward draft of an email (does not send). Optionally set to/cc/bcc recipients and prepend body OR comment above the forwarded message.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "description": "Original message ID to forward" },
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Recipient email addresses" },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "bcc": { "type": "array", "items": { "type": "string" } },
+                    "body": { "type": "string", "description": "Text/HTML to prepend above the forwarded email" },
+                    "content_type": { "type": "string", "enum": ["text", "html"], "description": "Default: text" },
+                    "comment": { "type": "string", "description": "Optional simple Graph forward comment (mutually exclusive with body)" }
+                },
+                "required": ["message_id"]
+            }),
+        ),
+        ToolDef::new(
+            "send_draft",
+            "Send an existing Outlook draft by message_id (preserves thread headers and any attached files).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "description": "Draft message ID to send" }
+                },
+                "required": ["message_id"]
+            }),
+        ),
+        ToolDef::new(
+            "mail_attachments",
+            "List attachments on an email, download an attachment to disk (screens text attachments via streamline-guard), or attach a local file (up to 25 MiB) to a draft.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "download", "add"] },
+                    "message_id": { "type": "string", "description": "Message or draft ID" },
+                    "attachment_id": { "type": "string", "description": "Required for action='download'" },
+                    "save_path": { "type": "string", "description": "Optional local path for action='download' (default: ~/.cache/outlook-attachments/)" },
+                    "file_path": { "type": "string", "description": "Required local file path for action='add'" },
+                    "name": { "type": "string", "description": "Optional override filename for action='add'" },
+                    "content_type": { "type": "string", "description": "Optional MIME type override for action='add'" }
+                },
+                "required": ["action", "message_id"]
             }),
         ),
         ToolDef::new(
@@ -196,6 +272,35 @@ async fn screen_outlook_result(
             }
             val["guard"] = json!({"enabled": true, "safe": safe, "flagged": flagged, "blocked": blocked});
         }
+        "mail_attachments" => {
+            if let Some(preview) = val.get("textPreview").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                let att_id = val.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("attachment");
+                let combined = format!("Attachment: {name}\n\n{preview}");
+                match guard.scan_text(&format!("outlook://attachment/{att_id}"), &combined).await? {
+                    GuardDecision::Safe(v) => {
+                        val["guard"] = json!({"verdict": "safe", "score": v.score});
+                    }
+                    GuardDecision::Flag(v) => {
+                        let p = flag_prefix(&v);
+                        val["textPreview"] = json!(format!("{p}\n\n{preview}"));
+                        val["guard"] = json!({"verdict": "flag", "score": v.score, "category": v.category});
+                    }
+                    GuardDecision::Block(v) => {
+                        let notice = block_notice(&v);
+                        if let Some(sp) = val.get("savedPath").and_then(|p| p.as_str()) {
+                            let _ = std::fs::remove_file(sp);
+                        }
+                        val["savedPath"] = json!(null);
+                        val["textPreview"] = json!(notice);
+                        val["guard"] = json!({"verdict": "block", "score": v.score, "category": v.category, "blocked": true});
+                    }
+                    GuardDecision::Unscanned(err) => {
+                        val["guard"] = json!({"verdict": "unscanned", "warning": "streamline-guard unreachable", "error": err});
+                    }
+                }
+            }
+        }
         _ => {}
     }
     Ok(val)
@@ -210,9 +315,14 @@ async fn handle_tool(
     let res: Result<Value> = match name.as_str() {
         "list_mail_messages" => client.list_mail_messages(&args).await,
         "get_mail_message" => client.get_mail_message(&args).await,
+        "create_draft" => client.create_draft(&args).await,
         "send_mail" => client.send_mail(&args).await,
         "update_mail_message" => client.update_mail_message(&args).await,
+        "create_reply_draft" => client.create_reply_draft(&args).await,
         "create_reply_all_draft" => client.create_reply_all_draft(&args).await,
+        "create_forward_draft" => client.create_forward_draft(&args).await,
+        "send_draft" => client.send_draft(&args).await,
+        "mail_attachments" => client.mail_attachments(&args).await,
         "list_chats" => client.list_chats(&args).await,
         "list_chat_messages" => client.list_chat_messages(&args).await,
         other => return ToolResult::error(format!("Unknown tool: {other}")),
