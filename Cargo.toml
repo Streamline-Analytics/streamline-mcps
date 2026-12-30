@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/mcp-common",
-    "crates/jira-mcp",
     "crates/outlook-mcp",
     "crates/pbi-vm-mcp",
     "crates/pbi-qa",

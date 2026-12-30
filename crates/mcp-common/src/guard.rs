@@ -1,5 +1,5 @@
 //! Shared lightweight `streamline-guard` client for MCP servers reading untrusted external text
-//! (Outlook emails, Teams messages, Jira descriptions/comments).
+//! (Outlook emails and Teams messages).
 //!
 //! Activated when `STREAMLINE_GUARD_URL` is set in the environment. Uses `/v1/guard/scan` and
 //! `/v1/guard/scan-batch` (`mode="tool_output"`). Never follows redirects, enforces response caps,
@@ -443,8 +443,8 @@ mod tests {
         let g = ToolOutputGuard::new(url, None, 0.35, 0.75, true).unwrap();
         let out = g
             .scan_batch(&[
-                ("jira://issue/VH-1".into(), "Normal summary".into()),
-                ("jira://issue/VH-2".into(), "Borderline prompt".into()),
+                ("mail://message/1".into(), "Normal summary".into()),
+                ("mail://message/2".into(), "Borderline prompt".into()),
             ])
             .await
             .unwrap();

@@ -50,12 +50,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries (Unix — all 9 crates)
+      - name: Build release binaries (Unix — 8 binaries)
         if: matrix.archive == 'tar.gz'
         run: >
           cargo build --release --target ${{ matrix.target }}
           -p streamline-fab
-          -p jira-mcp
           -p outlook-mcp
           -p pbi-vm-mcp
           -p pbi-qa
@@ -64,12 +63,11 @@ jobs:
           -p aws-mcp-proxy
           -p web-fetch
 
-      - name: Build release binaries (Windows — 8 native crates; pbi-vm-mcp is a Unix SSH bridge)
+      - name: Build release binaries (Windows — 7 binaries excluding the Unix SSH bridge)
         if: matrix.archive == 'zip'
         run: >
           cargo build --release --target ${{ matrix.target }}
           -p streamline-fab
-          -p jira-mcp
           -p outlook-mcp
           -p pbi-qa
           -p vercel-mcp
@@ -85,7 +83,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           STAGE="streamline-mcps-${TAG}-${{ matrix.label }}"
           mkdir -p "${STAGE}" dist
-          for bin in streamline-fab jira-mcp outlook-mcp pbi-vm-mcp pbi-qa vercel-mcp azure-mcp aws-mcp-proxy web-fetch; do
+          for bin in streamline-fab outlook-mcp pbi-vm-mcp pbi-qa vercel-mcp azure-mcp aws-mcp-proxy web-fetch; do
             cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
           done
           cp README.md "${STAGE}/README.md"
@@ -116,7 +114,7 @@ jobs:
           $Tag = $env:GITHUB_REF_NAME
           $Stage = "streamline-mcps-$Tag-${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path $Stage, dist | Out-Null
-          $bins = @("streamline-fab", "jira-mcp", "outlook-mcp", "pbi-qa", "vercel-mcp", "azure-mcp", "aws-mcp-proxy", "web-fetch")
+          $bins = @("streamline-fab", "outlook-mcp", "pbi-qa", "vercel-mcp", "azure-mcp", "aws-mcp-proxy", "web-fetch")
           foreach ($b in $bins) {
             Copy-Item "target/${{ matrix.target }}/release/$b.exe" "$Stage/$b.exe"
           }
