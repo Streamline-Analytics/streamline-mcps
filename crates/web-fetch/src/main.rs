@@ -707,10 +707,8 @@ fn render_element(
             "li" => out.push_str("\n- "),
             "pre" => out.push_str("\n```\n"),
             "p" | "div" | "section" | "tr" | "br" | "aside" => out.push('\n'),
-            "td" | "th" => {
-                if !out.is_empty() && !out.ends_with('\n') && !out.ends_with("| ") {
-                    out.push_str(" | ");
-                }
+            "td" | "th" if !out.is_empty() && !out.ends_with('\n') && !out.ends_with("| ") => {
+                out.push_str(" | ");
             }
             _ => {}
         }

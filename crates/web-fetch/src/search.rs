@@ -311,7 +311,7 @@ pub async fn screen_search_results(
             let mut total_latency = 0.0f64;
             let mut out_results = Vec::with_capacity(results.len());
 
-            for (item, scan) in results.into_iter().zip(scans.into_iter()) {
+            for (item, scan) in results.into_iter().zip(scans) {
                 total_latency += scan.latency_ms;
                 let effective = if scan.score >= cfg.block_threshold || scan.verdict == "block" {
                     "block"

@@ -227,13 +227,7 @@ pub fn validate_quarantine_id(id: &str) -> Result<()> {
 
 fn generate_quarantine_id() -> Result<String> {
     let mut entropy = [0u8; 32];
-    #[cfg(unix)]
-    {
-        let mut f = fs::File::open("/dev/urandom")
-            .context("Failed to open /dev/urandom for quarantine ID generation")?;
-        f.read_exact(&mut entropy)
-            .context("Failed to read OS CSPRNG entropy")?;
-    }
+    getrandom::fill(&mut entropy).context("Failed to read OS CSPRNG entropy")?;
     let mut hasher = Sha256::new();
     hasher.update(entropy);
     let nanos = SystemTime::now()
@@ -815,6 +809,15 @@ fn append_audit_log_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_quarantine_ids_are_valid_and_distinct() {
+        let first = generate_quarantine_id().expect("first quarantine ID");
+        let second = generate_quarantine_id().expect("second quarantine ID");
+        validate_quarantine_id(&first).expect("first ID format");
+        validate_quarantine_id(&second).expect("second ID format");
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn quarantine_id_validation_rejects_traversal() {
