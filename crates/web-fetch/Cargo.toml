@@ -9,6 +9,7 @@ description = "Pure-Rust SSRF-safe HTML-to-Markdown readability fetcher CLI & MC
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = { version = "0.4", features = ["std"] }
 mcp-common = { path = "../mcp-common" }
 reqwest = { workspace = true }
 scraper = "0.22"

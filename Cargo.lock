@@ -2563,6 +2563,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "getrandom 0.4.4",
  "libc",
  "mcp-common",
  "reqwest",
